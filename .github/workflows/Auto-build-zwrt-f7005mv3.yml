@@ -1,0 +1,230 @@
+name: Auto Build ZWRT for F7005MV3 (master)
+
+on:
+  schedule:
+    # 每 2 小时检测一次 fxfall/ZWRT 的 master 分支是否有新提交（UTC 时间）
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      clean_build:
+        description: "是否清理旧编译产物（首次、切换分支或改内核/工具链建议 true）"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      force_build:
+        description: "手动触发时是否跳过更新检测强制编译"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      push_to_fork:
+        description: "合并上游更新后是否推送回当前 Fork 的 master 分支"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: write
+
+jobs:
+  check-update:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      latest_sha: ${{ steps.check.outputs.latest_sha }}
+      short_sha: ${{ steps.check.outputs.short_sha }}
+      latest_repo: ${{ steps.check.outputs.latest_repo }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+    steps:
+      - name: Check upstream master branch on fxfall/ZWRT
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_BUILD: ${{ inputs.force_build || 'false' }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_OWNER="fxfall"
+          UPSTREAM_REPO="ZWRT"
+          UPSTREAM_BRANCH="master"
+
+          LATEST_SHA=$(gh api "repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/commits/${UPSTREAM_BRANCH}" --jq '.sha // ""')
+          if [ -z "$LATEST_SHA" ]; then
+            echo "Failed to fetch commit SHA for ${UPSTREAM_OWNER}/${UPSTREAM_REPO}@${UPSTREAM_BRANCH}" >&2
+            exit 1
+          fi
+
+          SHORT_SHA="${LATEST_SHA:0:7}"
+          LATEST_REPO="${UPSTREAM_OWNER}/${UPSTREAM_REPO} (${UPSTREAM_BRANCH})"
+
+          # 检查当前仓库最新 Release 中记录的 fxfall_sha
+          LAST_RELEASE_TAG=$(gh release list --limit 1 --json tagName --jq '.[0].tagName // ""')
+          LAST_BUILT_SHA=""
+          if [ -n "$LAST_RELEASE_TAG" ]; then
+            LAST_BUILT_SHA=$(gh release view "$LAST_RELEASE_TAG" --json body --jq '.body // ""' | grep -oE 'fxfall_sha:[A-Za-z0-9_-]+' | head -n1 | cut -d: -f2 || true)
+          fi
+
+          TAG_NAME="f7005mv3-master-$(date -u +%Y%m%d-%H%M%S)-${SHORT_SHA}"
+
+          if [ "$FORCE_BUILD" = "true" ] || [ "$LATEST_SHA" != "$LAST_BUILT_SHA" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "latest_sha=${LATEST_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "latest_repo=${LATEST_REPO}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check-update
+    if: needs.check-update.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork repository
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Sync upstream master into current branch
+        env:
+          UPSTREAM_URL: https://github.com/fxfall/ZWRT.git
+          TARGET_BRANCH: master
+          LATEST_SHA: ${{ needs.check-update.outputs.latest_sha }}
+          PUSH_TO_FORK: ${{ inputs.push_to_fork || 'false' }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch upstream "$TARGET_BRANCH"
+
+          git checkout -B "$TARGET_BRANCH"
+          git merge --ff-only "upstream/$TARGET_BRANCH" || git merge "upstream/$TARGET_BRANCH" --no-edit
+
+          # 确认当前工作区已对齐目标 commit
+          git checkout -f "$LATEST_SHA"
+
+          if [ "$PUSH_TO_FORK" = "true" ]; then
+            git checkout -B "$TARGET_BRANCH" "$LATEST_SHA"
+            git push origin "$TARGET_BRANCH"
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache cmake cpio curl device-tree-compiler dwarves flex gawk gcc-multilib \
+            g++-multilib gettext genisoimage git gperf haveged help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses5-dev libncursesw5-dev libssl-dev libtool lrzsz mklibs \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip \
+            python3-pyelftools qemu-utils rsync scons squashfs-tools subversion \
+            swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Configure ccache environment
+        run: |
+          mkdir -p ~/.cache/ccache
+          ccache -M 6G || true
+          echo "/usr/lib/ccache" >> "$GITHUB_PATH"
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target and packages for F7005MV3
+        run: |
+          cat << 'EOF' > .config
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y
+
+          CONFIG_KERNEL_DEBUG_KERNEL=y
+          CONFIG_KERNEL_DEBUG_INFO=y
+          CONFIG_KERNEL_DEBUG_INFO_REDUCED=n
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+
+          CONFIG_PACKAGE_libstdcpp=y
+          CONFIG_PACKAGE_kmod-nfnetlink-queue=y
+          CONFIG_PACKAGE_kmod-nft-queue=y
+          CONFIG_PACKAGE_kmod-sched-bpf=y
+          CONFIG_PACKAGE_kmod-sched-core=y
+          CONFIG_PACKAGE_kmod-veth=y
+          CONFIG_PACKAGE_kmod-inet-diag=y
+          CONFIG_PACKAGE_kmod-netlink-diag=y
+          CONFIG_PACKAGE_kmod-xdp-sockets-diag=y
+
+          CONFIG_PACKAGE_honk=y
+          CONFIG_PACKAGE_dae=y
+          CONFIG_PACKAGE_mcfast=y
+          CONFIG_PACKAGE_luci-app-flowproxy=y
+          CONFIG_PACKAGE_luci-app-prism=y
+          EOF
+          make defconfig
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: zwrt-f7005mv3-master-${{ runner.os }}-${{ hashFiles('.config') }}
+          restore-keys: |
+            zwrt-f7005mv3-master-${{ runner.os }}-
+
+      - name: Verify selected packages in .config
+        run: |
+          grep -E "DEVICE_zte_f7005mv3|DEBUG_INFO_BTF|libstdcpp|kmod-nfnetlink-queue|kmod-nft-queue|kmod-sched-bpf|kmod-sched-core|kmod-veth|kmod-inet-diag|honk|dae|mcfast|luci-app-flowproxy|luci-app-prism" .config || true
+
+      - name: Optional clean
+        if: inputs.clean_build == 'true'
+        run: make clean
+
+      - name: Download sources
+        run: make download -j$(nproc)
+
+      - name: Compile firmware
+        env:
+          FORCE_UNSAFE_CONFIGURE: 1
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Check built firmware artifacts
+        run: |
+          ls -lh bin/targets/zte/zx279133/*f7005mv3*
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-f7005mv3-firmware
+          path: bin/targets/zte/zx279133/*f7005mv3*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.check-update.outputs.release_tag }}
+          name: "ZWRT F7005MV3 master (${{ needs.check-update.outputs.short_sha }})"
+          body: |
+            Automated ZWRT build for ZTE F7005MV3 from `master` branch.
+            - Upstream repo: https://github.com/fxfall/ZWRT
+            - Source branch: ${{ needs.check-update.outputs.latest_repo }}
+            - fxfall_sha:${{ needs.check-update.outputs.latest_sha }}
+          files: |
+            bin/targets/zte/zx279133/*f7005mv3*
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
