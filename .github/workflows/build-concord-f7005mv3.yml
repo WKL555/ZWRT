@@ -1,0 +1,240 @@
+name: Build Concord for ZTE F7005MV3
+
+on:
+  workflow_dispatch:
+    inputs:
+      concord_ref:
+        description: "Branch, tag or commit in WKL555/concord"
+        required: true
+        default: "main"
+        type: string
+      apk_arch:
+        description: "Must match the router's apk --print-arch (your reported value: aarch64)"
+        required: true
+        default: "aarch64"
+        type: string
+      package_version:
+        description: "APK package version"
+        required: true
+        default: "0.1.0-r1"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: concord-f7005mv3
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ARM64 Cortex-A53 binary and APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    env:
+      TARGET: aarch64-unknown-linux-musl
+      APK_ARCH: ${{ inputs.apk_arch }}
+      PACKAGE_VERSION: ${{ inputs.package_version }}
+
+    steps:
+      - name: Checkout ZWRT
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang llvm lld cmake ninja-build meson \
+            perl nasm pkg-config libssl-dev zlib1g-dev libzstd-dev \
+            python3 python3-pip git curl wget xz-utils file binutils
+
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+
+      - name: Install cargo-zigbuild
+        run: |
+          set -eux
+          cargo install cargo-zigbuild --locked
+          rustc --version
+          cargo --version
+          zig version
+          cargo zigbuild --version
+
+      - name: Checkout WKL555 Concord source
+        uses: actions/checkout@v4
+        with:
+          repository: WKL555/concord
+          ref: ${{ inputs.concord_ref }}
+          path: concord-src
+          fetch-depth: 1
+
+      - name: Verify Concord workspace
+        working-directory: concord-src
+        run: |
+          set -eux
+          test -f Cargo.toml
+          test -f Cargo.lock
+          test -f rust-toolchain.toml
+          grep -q 'name = "concord-desktop"' bins/desktop/Cargo.toml
+          grep -q 'name = "concord"' bins/desktop/Cargo.toml
+          grep -q 'channel = "1.100.0"' rust-toolchain.toml
+          echo "Concord source revision:"
+          git rev-parse HEAD
+
+      - name: Configure ARM64 Cortex-A53 cross compiler
+        shell: bash
+        run: |
+          set -eux
+          mkdir -p "$RUNNER_TEMP/cross"
+
+          cat > "$RUNNER_TEMP/cross/aarch64-linux-musl-gcc" <<'EOF'
+          #!/usr/bin/env bash
+          exec zig cc -target aarch64-linux-musl -mcpu=cortex_a53 "$@"
+          EOF
+
+          cat > "$RUNNER_TEMP/cross/aarch64-linux-musl-g++" <<'EOF'
+          #!/usr/bin/env bash
+          exec zig c++ -target aarch64-linux-musl -mcpu=cortex_a53 "$@"
+          EOF
+
+          chmod +x "$RUNNER_TEMP/cross/"*
+
+          {
+            echo "PATH=$RUNNER_TEMP/cross:$PATH"
+            echo "CC_aarch64_unknown_linux_musl=$RUNNER_TEMP/cross/aarch64-linux-musl-gcc"
+            echo "CXX_aarch64_unknown_linux_musl=$RUNNER_TEMP/cross/aarch64-linux-musl-g++"
+            echo "AR_aarch64_unknown_linux_musl=$(command -v llvm-ar)"
+            echo "RANLIB_aarch64_unknown_linux_musl=$(command -v llvm-ranlib)"
+            echo "CFLAGS_aarch64_unknown_linux_musl=-mcpu=cortex_a53"
+            echo "CXXFLAGS_aarch64_unknown_linux_musl=-mcpu=cortex_a53"
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS=-C target-cpu=cortex-a53 -C target-feature=+crt-static"
+            echo "AWS_LC_SYS_NO_JITTER_ENTROPY=1"
+          } >> "$GITHUB_ENV"
+
+          "$RUNNER_TEMP/cross/aarch64-linux-musl-gcc" --version
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            concord-src -> target
+
+      - name: Build Concord ARM64 executable
+        working-directory: concord-src
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          cargo zigbuild \
+            --release \
+            --locked \
+            -p concord-desktop \
+            --target "$TARGET"
+
+          BIN="target/$TARGET/release/concord"
+          test -s "$BIN"
+
+          file "$BIN"
+          readelf -h "$BIN"
+          readelf -l "$BIN" || true
+          readelf -d "$BIN" || true
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          install -m 755 "$BIN" "$GITHUB_WORKSPACE/dist/concord"
+
+      - name: Build APK v3 packaging tool
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          git clone --depth 1 https://gitlab.alpinelinux.org/alpine/apk-tools.git apk-tools-src
+          cd apk-tools-src
+
+          meson setup build \
+            --buildtype=release \
+            -Ddocs=disabled \
+            -Dhelp=disabled \
+            -Dlua=disabled \
+            -Dpython=disabled \
+            -Dtests=disabled \
+            -Durl_backend=wget \
+            -Dzstd=enabled
+
+          ninja -C build
+          test -x build/src/apk
+          build/src/apk --version
+
+          echo "APK_TOOL=$GITHUB_WORKSPACE/apk-tools-src/build/src/apk" >> "$GITHUB_ENV"
+
+      - name: Package Concord as ImmortalWrt APK v3
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          test -x "$APK_TOOL"
+          test -s dist/concord
+          test -n "$APK_ARCH"
+          test -n "$PACKAGE_VERSION"
+
+          mkdir -p package-root/usr/bin
+          install -m 755 dist/concord package-root/usr/bin/concord
+
+          APK_FILE="concord-$PACKAGE_VERSION-$APK_ARCH.apk"
+
+          "$APK_TOOL" mkpkg \
+            --compat 3.0.0_pre1 \
+            --info "name:concord" \
+            --info "version:$PACKAGE_VERSION" \
+            --info "arch:$APK_ARCH" \
+            --info "description:Concord proxy core for ZTE F7005MV3" \
+            --info "license:GPL-3.0-or-later" \
+            --info "origin:WKL555/concord" \
+            --info "url:https://github.com/WKL555/concord" \
+            --info "maintainer:WKL555" \
+            --info "depends:ca-bundle" \
+            --files package-root \
+            --output "dist/$APK_FILE"
+
+          test -s "dist/$APK_FILE"
+          file "dist/$APK_FILE"
+          ls -lh dist
+
+      - name: Generate checksums and build information
+        shell: bash
+        run: |
+          set -eux
+          {
+            echo "Source repository: https://github.com/WKL555/concord"
+            echo "Source ref: ${{ inputs.concord_ref }}"
+            echo "Source commit: $(git -C concord-src rev-parse HEAD)"
+            echo "Rust target: $TARGET"
+            echo "CPU tuning: Cortex-A53"
+            echo "APK architecture: $APK_ARCH"
+            echo "Kernel compatibility: userspace binary; no kernel module included"
+          } > dist/BUILD-INFO.txt
+
+          cd dist
+          sha256sum concord *.apk > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Concord-F7005MV3-ARM64
+          path: |
+            dist/concord
+            dist/*.apk
+            dist/SHA256SUMS
+            dist/BUILD-INFO.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
