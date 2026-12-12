@@ -67,7 +67,8 @@ jobs:
           rustc --version
           cargo --version
           zig version
-          cargo zigbuild --version
+          cargo zigbuild --help >/dev/null
+          echo "cargo-zigbuild command is available"
 
       - name: Checkout WKL555 Concord source
         uses: actions/checkout@v4
