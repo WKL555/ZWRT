@@ -187,6 +187,7 @@ jobs:
 
           mkdir -p package-root/usr/bin
           install -m 755 dist/concord package-root/usr/bin/concord
+          sudo chown -R root:root package-root
 
           APK_FILE="concord-$PACKAGE_VERSION-$APK_ARCH.apk"
 
