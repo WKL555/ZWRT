@@ -207,7 +207,7 @@ jobs:
           CONFIG_PACKAGE_honk=y
           CONFIG_PACKAGE_dae=y
           CONFIG_PACKAGE_mcfast=y
-          CONFIG_PACKAGE_luci-app-flowproxy=y
+          #CONFIG_PACKAGE_luci-app-flowproxy=y
           CONFIG_PACKAGE_luci-app-prism=y
           EOF
           make defconfig
