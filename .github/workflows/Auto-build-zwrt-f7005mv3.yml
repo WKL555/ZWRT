@@ -3,7 +3,7 @@ name: Auto Build ZWRT for F7005MV3 (master)
 on:
   schedule:
     # 每 2 小时检测一次 fxfall/ZWRT 的 master 分支是否有新提交（UTC 时间）
-    - cron: "17 */2 * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       clean_build:
