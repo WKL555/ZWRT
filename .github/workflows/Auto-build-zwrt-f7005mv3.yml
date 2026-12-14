@@ -3,7 +3,7 @@ name: Auto Build ZWRT for F7005MV3 (master)
 on:
   schedule:
     # 每 2 小时检测一次 fxfall/ZWRT 的 master 分支是否有新提交（UTC 时间）
-    - cron: "17 * * * *"
+    - cron: "17 */2 * * *"
   workflow_dispatch:
     inputs:
       clean_build:
@@ -23,7 +23,7 @@ on:
           - "false"
           - "true"
       push_to_fork:
-        description: "合并上游更新后是否推送回当前 Fork 的 master 分支"
+        description: "合并上游更新后是否推送回当前 Fork 工作流所在分支"
         required: false
         default: "false"
         type: choice
@@ -49,6 +49,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FORCE_BUILD: ${{ inputs.force_build || 'false' }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
 
@@ -56,51 +57,71 @@ jobs:
           UPSTREAM_REPO="ZWRT"
           UPSTREAM_BRANCH="master"
 
+          echo "Checking upstream: ${UPSTREAM_OWNER}/${UPSTREAM_REPO}@${UPSTREAM_BRANCH}"
           LATEST_SHA=$(gh api "repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/commits/${UPSTREAM_BRANCH}" --jq '.sha // ""')
           if [ -z "$LATEST_SHA" ]; then
-            echo "Failed to fetch commit SHA for ${UPSTREAM_OWNER}/${UPSTREAM_REPO}@${UPSTREAM_BRANCH}" >&2
+            echo "::error::Failed to fetch upstream commit SHA"
             exit 1
           fi
 
           SHORT_SHA="${LATEST_SHA:0:7}"
           LATEST_REPO="${UPSTREAM_OWNER}/${UPSTREAM_REPO} (${UPSTREAM_BRANCH})"
 
-          # 检查当前仓库最新 Release 中记录的 fxfall_sha
-          LAST_RELEASE_TAG=$(gh release list --limit 1 --json tagName --jq '.[0].tagName // ""')
+          # 此 Job 没有 checkout，所有 Release 命令必须显式指定仓库。
+          LAST_RELEASE_TAG=$(gh release list \
+            --repo "$GITHUB_REPOSITORY" \
+            --limit 1 \
+            --json tagName \
+            --jq '.[0].tagName // ""')
+
           LAST_BUILT_SHA=""
           if [ -n "$LAST_RELEASE_TAG" ]; then
-            LAST_BUILT_SHA=$(gh release view "$LAST_RELEASE_TAG" --json body --jq '.body // ""' | grep -oE 'fxfall_sha:[A-Za-z0-9_-]+' | head -n1 | cut -d: -f2 || true)
+            RELEASE_BODY=$(gh release view "$LAST_RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --json body \
+              --jq '.body // ""')
+            LAST_BUILT_SHA=$(printf '%s\n' "$RELEASE_BODY" \
+              | grep -oE 'fxfall_sha:[A-Fa-f0-9]+' \
+              | head -n 1 \
+              | cut -d: -f2 || true)
           fi
 
           TAG_NAME="f7005mv3-master-$(date -u +%Y%m%d-%H%M%S)-${SHORT_SHA}"
 
+          echo "Upstream SHA: $LATEST_SHA"
+          echo "Last released upstream SHA: ${LAST_BUILT_SHA:-none}"
+
           if [ "$FORCE_BUILD" = "true" ] || [ "$LATEST_SHA" != "$LAST_BUILT_SHA" ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "A build is required."
           else
             echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Upstream has not changed; skipping build."
           fi
 
-          echo "latest_sha=${LATEST_SHA}" >> "$GITHUB_OUTPUT"
-          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "latest_repo=${LATEST_REPO}" >> "$GITHUB_OUTPUT"
-          echo "release_tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "latest_sha=$LATEST_SHA" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "latest_repo=$LATEST_REPO" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
 
   build:
     needs: check-update
     if: needs.check-update.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout fork repository
+      - name: Checkout current Fork branch
         uses: actions/checkout@v4
         with:
-          ref: master
+          # Schedule runs use the repository default branch; manual runs use the selected ref.
+          ref: ${{ github.ref_name }}
           fetch-depth: 0
+          persist-credentials: true
 
-      - name: Sync upstream master into current branch
+      - name: Merge upstream master while preserving Fork changes
         env:
           UPSTREAM_URL: https://github.com/fxfall/ZWRT.git
-          TARGET_BRANCH: master
-          LATEST_SHA: ${{ needs.check-update.outputs.latest_sha }}
+          TARGET_BRANCH: ${{ github.ref_name }}
+          EXPECTED_UPSTREAM_SHA: ${{ needs.check-update.outputs.latest_sha }}
           PUSH_TO_FORK: ${{ inputs.push_to_fork || 'false' }}
         run: |
           set -euo pipefail
@@ -108,18 +129,32 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          # 不使用 reset、checkout -B 或强制推送，避免覆盖 Fork 自有提交。
           git remote add upstream "$UPSTREAM_URL"
-          git fetch upstream "$TARGET_BRANCH"
+          git fetch --no-tags upstream "refs/heads/master:refs/remotes/upstream/master"
 
-          git checkout -B "$TARGET_BRANCH"
-          git merge --ff-only "upstream/$TARGET_BRANCH" || git merge "upstream/$TARGET_BRANCH" --no-edit
+          FETCHED_UPSTREAM_SHA=$(git rev-parse refs/remotes/upstream/master)
+          echo "Expected upstream SHA: $EXPECTED_UPSTREAM_SHA"
+          echo "Fetched upstream SHA:  $FETCHED_UPSTREAM_SHA"
 
-          # 确认当前工作区已对齐目标 commit
-          git checkout -f "$LATEST_SHA"
+          if [ "$FETCHED_UPSTREAM_SHA" != "$EXPECTED_UPSTREAM_SHA" ]; then
+            echo "::error::Upstream master changed between update check and fetch. Please rerun the workflow."
+            exit 1
+          fi
+
+          # 当前分支可能包含 Fork 的独有提交；正常合并会保留这些提交。
+          git switch "$TARGET_BRANCH"
+          git merge --no-edit refs/remotes/upstream/master
+
+          MERGED_SHA=$(git rev-parse HEAD)
+          echo "Merged commit: $MERGED_SHA"
+          echo "MERGED_SHA=$MERGED_SHA" >> "$GITHUB_ENV"
 
           if [ "$PUSH_TO_FORK" = "true" ]; then
-            git checkout -B "$TARGET_BRANCH" "$LATEST_SHA"
-            git push origin "$TARGET_BRANCH"
+            echo "Pushing merged branch back to origin/$TARGET_BRANCH"
+            git push origin "HEAD:refs/heads/$TARGET_BRANCH"
+          else
+            echo "push_to_fork=false; merged source will be used for this build only."
           fi
 
       - name: Install build dependencies
@@ -186,24 +221,30 @@ jobs:
 
       - name: Verify selected packages in .config
         run: |
-          grep -E "DEVICE_zte_f7005mv3|DEBUG_INFO_BTF|libstdcpp|kmod-nfnetlink-queue|kmod-nft-queue|kmod-sched-bpf|kmod-sched-core|kmod-veth|kmod-inet-diag|honk|dae|mcfast|luci-app-flowproxy|luci-app-prism" .config || true
+          grep -E "TARGET_zte|DEVICE_zte_f7005mv3|DEBUG_INFO_BTF|libstdcpp|kmod-nfnetlink-queue|kmod-nft-queue|kmod-sched-bpf|kmod-sched-core|kmod-veth|kmod-inet-diag|kmod-netlink-diag|kmod-xdp-sockets-diag|honk|dae|mcfast|luci-app-flowproxy|luci-app-prism" .config || true
 
       - name: Optional clean
         if: inputs.clean_build == 'true'
         run: make clean
 
       - name: Download sources
-        run: make download -j$(nproc)
+        run: make download -j"$(nproc)"
 
       - name: Compile firmware
         env:
           FORCE_UNSAFE_CONFIGURE: 1
         run: |
-          make -j$(nproc) || make -j1 V=s
+          make -j"$(nproc)" || make -j1 V=s
 
       - name: Check built firmware artifacts
         run: |
-          ls -lh bin/targets/zte/zx279133/*f7005mv3*
+          shopt -s nullglob
+          files=(bin/targets/zte/zx279133/*f7005mv3*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No F7005MV3 firmware artifacts were produced."
+            exit 1
+          fi
+          ls -lh "${files[@]}"
 
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
@@ -211,6 +252,7 @@ jobs:
           name: zwrt-f7005mv3-firmware
           path: bin/targets/zte/zx279133/*f7005mv3*
           if-no-files-found: error
+          compression-level: 0
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
@@ -218,10 +260,12 @@ jobs:
           tag_name: ${{ needs.check-update.outputs.release_tag }}
           name: "ZWRT F7005MV3 master (${{ needs.check-update.outputs.short_sha }})"
           body: |
-            Automated ZWRT build for ZTE F7005MV3 from `master` branch.
+            Automated ZWRT build for ZTE F7005MV3.
             - Upstream repo: https://github.com/fxfall/ZWRT
             - Source branch: ${{ needs.check-update.outputs.latest_repo }}
             - fxfall_sha:${{ needs.check-update.outputs.latest_sha }}
+            - Fork branch: ${{ github.ref_name }}
+            - Merged commit: ${{ env.MERGED_SHA }}
           files: |
             bin/targets/zte/zx279133/*f7005mv3*
           draft: false
