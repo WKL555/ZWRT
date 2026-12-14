@@ -202,6 +202,7 @@ jobs:
           CONFIG_PACKAGE_kmod-inet-diag=y
           CONFIG_PACKAGE_kmod-netlink-diag=y
           CONFIG_PACKAGE_kmod-xdp-sockets-diag=y
+          CONFIG_PACKAGE_kmod-dummy=y
 
           CONFIG_PACKAGE_honk=y
           CONFIG_PACKAGE_dae=y
