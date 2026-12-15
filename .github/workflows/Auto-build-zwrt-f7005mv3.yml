@@ -1,8 +1,8 @@
-name: Auto Build ZWRT for F7005MV3 (master)
+name: Auto Build ZWRT for F7005MV3 (next)
 
 on:
   schedule:
-    # 每 1 小时检测一次 fxfall/ZWRT 的 master 分支是否有新提交（UTC 时间）
+    # 每 1 小时检测一次 fxfall/ZWRT 的 next 分支是否有新提交（UTC 时间）
     - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
@@ -23,13 +23,13 @@ on:
           - "false"
           - "true"
       push_to_fork:
-        description: "合并上游更新后是否推送回当前 Fork 工作流所在分支"
+        description: "合并上游更新后是否自动推送到 WKL555/ZWRT 的 next 分支"
         required: false
-        default: "false"
+        default: "true"
         type: choice
         options:
-          - "false"
           - "true"
+          - "false"
 
 permissions:
   contents: write
@@ -44,7 +44,7 @@ jobs:
       latest_repo: ${{ steps.check.outputs.latest_repo }}
       release_tag: ${{ steps.check.outputs.release_tag }}
     steps:
-      - name: Check upstream master branch on fxfall/ZWRT
+      - name: Check upstream next branch on fxfall/ZWRT
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -55,7 +55,7 @@ jobs:
 
           UPSTREAM_OWNER="fxfall"
           UPSTREAM_REPO="ZWRT"
-          UPSTREAM_BRANCH="master"
+          UPSTREAM_BRANCH="next"
 
           echo "Checking upstream: ${UPSTREAM_OWNER}/${UPSTREAM_REPO}@${UPSTREAM_BRANCH}"
           LATEST_SHA=$(gh api "repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/commits/${UPSTREAM_BRANCH}" --jq '.sha // ""')
@@ -86,7 +86,7 @@ jobs:
               | cut -d: -f2 || true)
           fi
 
-          TAG_NAME="f7005mv3-master-$(date -u +%Y%m%d-%H%M%S)-${SHORT_SHA}"
+          TAG_NAME="f7005mv3-next-$(date -u +%Y%m%d-%H%M%S)-${SHORT_SHA}"
 
           echo "Upstream SHA: $LATEST_SHA"
           echo "Last released upstream SHA: ${LAST_BUILT_SHA:-none}"
@@ -113,16 +113,16 @@ jobs:
         uses: actions/checkout@v4
         with:
           # Schedule runs use the repository default branch; manual runs use the selected ref.
-          ref: ${{ github.ref_name }}
+          ref: next
           fetch-depth: 0
           persist-credentials: true
 
-      - name: Merge upstream master while preserving Fork changes
+      - name: Merge upstream next while preserving Fork changes
         env:
           UPSTREAM_URL: https://github.com/fxfall/ZWRT.git
-          TARGET_BRANCH: ${{ github.ref_name }}
+          TARGET_BRANCH: next
           EXPECTED_UPSTREAM_SHA: ${{ needs.check-update.outputs.latest_sha }}
-          PUSH_TO_FORK: ${{ inputs.push_to_fork || 'false' }}
+          PUSH_TO_FORK: ${{ inputs.push_to_fork || 'true' }}
         run: |
           set -euo pipefail
 
@@ -131,20 +131,20 @@ jobs:
 
           # 不使用 reset、checkout -B 或强制推送，避免覆盖 Fork 自有提交。
           git remote add upstream "$UPSTREAM_URL"
-          git fetch --no-tags upstream "refs/heads/master:refs/remotes/upstream/master"
+          git fetch --no-tags upstream "refs/heads/next:refs/remotes/upstream/next"
 
-          FETCHED_UPSTREAM_SHA=$(git rev-parse refs/remotes/upstream/master)
+          FETCHED_UPSTREAM_SHA=$(git rev-parse refs/remotes/upstream/next)
           echo "Expected upstream SHA: $EXPECTED_UPSTREAM_SHA"
           echo "Fetched upstream SHA:  $FETCHED_UPSTREAM_SHA"
 
           if [ "$FETCHED_UPSTREAM_SHA" != "$EXPECTED_UPSTREAM_SHA" ]; then
-            echo "::error::Upstream master changed between update check and fetch. Please rerun the workflow."
+            echo "::error::Upstream next changed between update check and fetch. Please rerun the workflow."
             exit 1
           fi
 
           # 当前分支可能包含 Fork 的独有提交；正常合并会保留这些提交。
           git switch "$TARGET_BRANCH"
-          git merge --no-edit refs/remotes/upstream/master
+          git merge --no-edit refs/remotes/upstream/next
 
           MERGED_SHA=$(git rev-parse HEAD)
           echo "Merged commit: $MERGED_SHA"
@@ -216,9 +216,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: zwrt-f7005mv3-master-${{ runner.os }}-${{ hashFiles('.config') }}
+          key: zwrt-f7005mv3-next-${{ runner.os }}-${{ hashFiles('.config') }}
           restore-keys: |
-            zwrt-f7005mv3-master-${{ runner.os }}-
+            zwrt-f7005mv3-next-${{ runner.os }}-
 
       - name: Verify selected packages in .config
         run: |
@@ -259,13 +259,13 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.check-update.outputs.release_tag }}
-          name: "ZWRT F7005MV3 master (${{ needs.check-update.outputs.short_sha }})"
+          name: "ZWRT F7005MV3 next (${{ needs.check-update.outputs.short_sha }})"
           body: |
             Automated ZWRT build for ZTE F7005MV3.
             - Upstream repo: https://github.com/fxfall/ZWRT
             - Source branch: ${{ needs.check-update.outputs.latest_repo }}
             - fxfall_sha:${{ needs.check-update.outputs.latest_sha }}
-            - Fork branch: ${{ github.ref_name }}
+            - Fork branch: next
             - Merged commit: ${{ env.MERGED_SHA }}
           files: |
             bin/targets/zte/zx279133/*f7005mv3*
