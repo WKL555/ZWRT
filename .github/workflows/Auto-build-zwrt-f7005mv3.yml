@@ -109,10 +109,21 @@ jobs:
     if: needs.check-update.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
+      - name: Validate workflow-capable push token
+        env:
+          WORKFLOW_TOKEN: ${{ secrets.WORKFLOW_TOKEN }}
+        run: |
+          if [ -z "$WORKFLOW_TOKEN" ]; then
+            echo "::error::Missing repository secret WORKFLOW_TOKEN. Create a fine-grained PAT with Contents: Read and write and Workflows: Read and write, then add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
       - name: Checkout current Fork branch
         uses: actions/checkout@v4
         with:
-          # Schedule runs use the repository default branch; manual runs use the selected ref.
+          # WORKFLOW_TOKEN is required because upstream merges may modify .github/workflows/*.
+          # GITHUB_TOKEN cannot push workflow-file changes, even with contents: write.
+          token: ${{ secrets.WORKFLOW_TOKEN }}
           ref: next
           fetch-depth: 0
           persist-credentials: true
