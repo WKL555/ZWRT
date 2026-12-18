@@ -3,7 +3,7 @@ name: Auto Build ZWRT for F7005MV3 (next)
 on:
   schedule:
     # 每 1 小时检测一次 fxfall/ZWRT 的 next 分支是否有新提交（UTC 时间）
-    - cron: "17 * * * *"
+    - cron: '0 0 * * *'
   workflow_dispatch:
     inputs:
       clean_build:
