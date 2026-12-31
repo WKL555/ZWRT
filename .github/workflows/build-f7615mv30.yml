@@ -1,0 +1,84 @@
+
+name: Build ZWRT F7615MV30
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-f7615mv30
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build F7615MV30
+    runs-on: ubuntu-24.04
+
+    container:
+      image: ghcr.io/nattsu39/zwrt-build-env:ubuntu24.04
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Show build information
+        run: |
+          echo "================================"
+          echo "ZWRT F7615MV30"
+          echo "Branch: master"
+          echo "================================"
+          git log -1 --oneline
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure firmware
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615mv30=y
+
+          CONFIG_PACKAGE_luci-app-prism=y
+          CONFIG_PACKAGE_wget-ssl=y
+          EOF
+
+          make defconfig
+
+      - name: Download sources
+        run: |
+          make download -j$(nproc)
+
+      - name: Compile firmware
+        run: |
+          make -j$(nproc)
+
+      - name: Collect firmware
+        if: success()
+        run: |
+          mkdir -p release
+
+          find bin/targets/zte/zx279133 \
+            -type f \
+            \( -name '*sysupgrade.bin' \
+            -o -name '*initramfs.itb' \
+            -o -name '*.manifest' \
+            -o -name 'sha256sums' \) \
+            -exec cp {} release/ \;
+
+          echo "===== Firmware files ====="
+          ls -lh release/
+
+      - name: Upload firmware
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZWRT-F7615MV30
+          path: release/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
