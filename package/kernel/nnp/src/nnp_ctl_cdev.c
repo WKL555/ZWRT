@@ -43,6 +43,7 @@
 #include "nnp_pon_hw.h"
 #include "nnp_ext_api.h"
 #include "nnp_uapi.h"
+#include "nnp_coord.h"
 #include "nnp_ext_internal.h"
 
 #define NNP_CTL_CLIENT_PLCR_BASE	1U
@@ -1284,6 +1285,15 @@ static long nnp_ctl_qos_op(struct nnp_ctl_state *ctl, void __user *argp)
 	}
 	mutex_unlock(&g_nnp_ctl_lock);
 
+	if (!ret) {
+		struct nnp_coord_inval_ev ev;
+
+		memset(&ev, 0, sizeof(ev));
+		ev.kind = NNP_COORD_INVAL_POLICY_QOS;
+		ev.flags = NNP_COORD_INVAL_F_RESYNC_FT;
+		nnp_coord_inval_async(vpriv, &ev);
+	}
+
 	kfree(req);
 	return ret;
 }
@@ -1881,6 +1891,15 @@ static long nnp_ctl_tun_op(struct nnp_ctl_state *ctl, void __user *argp)
 		req->rx_xmit_packets = nnp_rx_sum_fakeip(vpriv);
 	}
 	mutex_unlock(&g_nnp_ctl_lock);
+
+	if (!ret && req->op == ZTE_NPU_TUN_OP_SET_CMD) {
+		struct nnp_coord_inval_ev ev;
+
+		memset(&ev, 0, sizeof(ev));
+		ev.kind = NNP_COORD_INVAL_POLICY_TUN;
+		ev.flags = NNP_COORD_INVAL_F_RESYNC_FT;
+		nnp_coord_inval_async(vpriv, &ev);
+	}
 
 	if (!ret && copy_to_user(argp, req, sizeof(*req)))
 		ret = -EFAULT;
@@ -2614,6 +2633,17 @@ static int nnp_ctl_tun_cfg_v2(struct nnp_ctl_state *ctl, void __user *argp)
 	req->tx_dl_sqm_punts = (u64)atomic64_read(&ctl->tun_stats.tx_dl_sqm_punts);
 	mutex_unlock(&g_nnp_ctl_lock);
 
+	if (!ret && (req->op == ZTE_NPU_TUN_V2_OP_APPLY_FULL ||
+		     req->op == ZTE_NPU_TUN_V2_OP_UPDATE_PORTS ||
+		     req->op == ZTE_NPU_TUN_V2_OP_DISABLE)) {
+		struct nnp_coord_inval_ev ev;
+
+		memset(&ev, 0, sizeof(ev));
+		ev.kind = NNP_COORD_INVAL_POLICY_TUN;
+		ev.flags = NNP_COORD_INVAL_F_RESYNC_FT;
+		nnp_coord_inval_async(vpriv, &ev);
+	}
+
 	if (copy_to_user(argp, req, sizeof(*req)))
 		ret = -EFAULT;
 	kfree(req);
@@ -2841,6 +2871,8 @@ static long nnp_ctl_unlocked_ioctl(struct file *file, unsigned int cmd,
 		return nnp_xlate_offload_flow_op_ioctl(ctl->vpriv, argp);
 	case NNP_IOC_XLATE_STATS:
 		return nnp_xlate_offload_stats_ioctl(ctl->vpriv, argp);
+	case NNP_IOC_PIPELINE_QUERY:
+		return nnp_coord_pipeline_query_ioctl(ctl->vpriv, argp);
 	default:
 		return -ENOTTY;
 	}
@@ -2956,12 +2988,14 @@ static int nnp_dbg_l2br_show(struct seq_file *m, void *v)
 	if (vpriv->v2_drv) {
 		unsigned int i, shown = 0U;
 
-		seq_printf(m, "l2_fdb_installed=%u fdb_lru_evictions=%u fttr_nodes=%u br_ifidx=%d sink_vid=%u\n",
+		seq_printf(m, "l2_fdb_installed=%u fdb_lru_evictions=%u fttr_nodes=%u br_ifidx=%d sink_vid=%u pon_l2b=%u pon_l2b_inval_gen=%llu\n",
 			   vpriv->v2_drv->l2_fdb_installed,
 			   vpriv->v2_drv->fdb_lru_evictions,
 			   vpriv->v2_drv->fttr_nodes_installed,
 			   READ_ONCE(vpriv->l2_br_ifindex),
-			   READ_ONCE(vpriv->l2_subif_sink_vid12));
+			   READ_ONCE(vpriv->l2_subif_sink_vid12),
+			   READ_ONCE(vpriv->pon_l2b_enabled) ? 1U : 0U,
+			   (unsigned long long)nnp_coord_get_pon_l2b_inval_gen(vpriv));
 		for (i = 0U; i < NNP_MAX_L2_BRIDGES; ++i) {
 			char br_name[IFNAMSIZ];
 			struct net_device *br_dev;
@@ -2974,29 +3008,76 @@ static int nnp_dbg_l2br_show(struct seq_file *m, void *v)
 			strscpy(br_name, br_dev ? br_dev->name : "?",
 				sizeof(br_name));
 			rcu_read_unlock();
-			seq_printf(m, "  br[%u] ifidx=%d name=%s untagged_vid=%u primary=%u subif=%u ports=%u\n",
+			seq_printf(m, "  br[%u] ifidx=%d name=%s untagged_vid=%u primary=%u subif=%u pon_br=%u pon_vid=%u mcast_vid=%u strict_untag=%u ports=%u\n",
 				   i, vpriv->l2_bridges[i].br_ifindex, br_name,
 				   vpriv->l2_bridges[i].untagged_vid12,
 				   vpriv->l2_bridges[i].is_primary ? 1U : 0U,
 				   vpriv->l2_bridges[i].subif_only ? 1U : 0U,
+				   vpriv->l2_bridges[i].is_pon_br ? 1U : 0U,
+				   vpriv->l2_bridges[i].pon_vid12,
+				   vpriv->l2_bridges[i].pon_mcast_vid12,
+				   vpriv->l2_bridges[i].lan_strict_untagged ? 1U : 0U,
 				   vpriv->l2_bridges[i].port_count);
+		}
+		for (i = 0U; i < NNP_L2B_H_MAX_VLANS; ++i) {
+			if (!vpriv->l2b_h_vlans[i].active)
+				continue;
+			seq_printf(m, "  l2b_h[%u] br=%d br_vid=%u pon_vid=%u key_vid=%u rx_only=%u untag=0x%llx tag=0x%llx sole_hp=%u\n",
+				   i, vpriv->l2b_h_vlans[i].br_ifindex,
+				   vpriv->l2b_h_vlans[i].br_vid,
+				   vpriv->l2b_h_vlans[i].pon_vid,
+				   vpriv->l2b_h_vlans[i].lan_key_vid,
+				   vpriv->l2b_h_vlans[i].rx_only ? 1U : 0U,
+				   (unsigned long long)vpriv->l2b_h_vlans[i].untagged_lan_hp_mask,
+				   (unsigned long long)vpriv->l2b_h_vlans[i].tagged_lan_hp_mask,
+				   vpriv->l2b_h_vlans[i].sole_lan_ifindex > 0 ?
+					vpriv->l2b_h_vlans[i].sole_lan_hp : 0U);
 		}
 		for (i = 0U; i < ARRAY_SIZE(vpriv->l2_fdb_shadow) && shown < 32U;
 		     ++i) {
 			if (!vpriv->l2_fdb_shadow[i].active)
 				continue;
-			seq_printf(m, "  fdb[%u] mac=%pM vid=%u raw_vid=%u br=%d port=%u ifidx=%d stat=%u pkts=%llu ext=%u\n",
+			seq_printf(m, "  fdb[%u] mac=%pM vid=%u raw_vid=%u br=%d port=%u ifidx=%d pon_up=%u vop=%u tci=0x%04x gem=0x%04x qid9=%u stat=%u pkts=%llu ext=%u\n",
 				   i, vpriv->l2_fdb_shadow[i].dmac,
 				   vpriv->l2_fdb_shadow[i].vid12,
 				   vpriv->l2_fdb_shadow[i].br_raw_vid,
 				   vpriv->l2_fdb_shadow[i].br_ifindex,
 				   vpriv->l2_fdb_shadow[i].hw_port,
 				   vpriv->l2_fdb_shadow[i].ifindex,
+				   vpriv->l2_fdb_shadow[i].pon_uplink ? 1U : 0U,
+				   vpriv->l2_fdb_shadow[i].vlan_op,
+				   vpriv->l2_fdb_shadow[i].egress_tci16,
+				   vpriv->l2_fdb_shadow[i].pon_gem_id16,
+				   vpriv->l2_fdb_shadow[i].pon_qid9,
 				   vpriv->l2_fdb_shadow[i].has_stat ?
 					vpriv->l2_fdb_shadow[i].stat_id : 0U,
 				   (unsigned long long)vpriv->l2_fdb_shadow[i].last_pkts,
 				   vpriv->l2_fdb_shadow[i].ext_learned ? 1U : 0U);
 			shown++;
+		}
+		for (i = 0U; i < ARRAY_SIZE(vpriv->mdb_shadow); ++i) {
+			if (!vpriv->mdb_shadow[i].active)
+				continue;
+			seq_printf(m, "  mdb[%u] mac=%pM vid=%u br=%d pmask=0x%llx pon_mc=%u vop=%u tci=0x%04x\n",
+				   i, vpriv->mdb_shadow[i].addr,
+				   vpriv->mdb_shadow[i].vid12,
+				   vpriv->mdb_shadow[i].br_ifindex,
+				   (unsigned long long)vpriv->mdb_shadow[i].port_mask,
+				   vpriv->mdb_shadow[i].pon_mcast ? 1U : 0U,
+				   vpriv->mdb_shadow[i].vlan_op,
+				   vpriv->mdb_shadow[i].egress_tci16);
+		}
+		for (i = 0U; i < NNP_L2B_H_MCAST_MAX; ++i) {
+			if (!vpriv->l2b_h_mcast[i].active)
+				continue;
+			seq_printf(m, "  l2b_h_mc[%u] mac=%pM pon_vid=%u br_vid=%u br=%d dst=%u vop=%u tci=0x%04x\n",
+				   i, vpriv->l2b_h_mcast[i].dmac,
+				   vpriv->l2b_h_mcast[i].pon_vid,
+				   vpriv->l2b_h_mcast[i].br_vid,
+				   vpriv->l2b_h_mcast[i].br_ifindex,
+				   vpriv->l2b_h_mcast[i].dst_hw_port,
+				   vpriv->l2b_h_mcast[i].vlan_op,
+				   vpriv->l2b_h_mcast[i].egress_tci16);
 		}
 	} else {
 		seq_puts(m, "l2br: v2_drv uninitialized\n");
@@ -3304,6 +3385,69 @@ static int nnp_dbg_usb_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(nnp_dbg_usb);
 
+static int nnp_dbg_pipeline_show(struct seq_file *m, void *v)
+{
+	struct nnp_kmod_priv *vpriv = m->private;
+
+	nnp_coord_pipeline_debugfs_show(m, vpriv);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(nnp_dbg_pipeline);
+
+static int nnp_dbg_admit_chain_show(struct seq_file *m, void *v)
+{
+	struct nnp_kmod_priv *vpriv = m->private;
+
+	nnp_coord_admit_debugfs_show(m, vpriv);
+	return 0;
+}
+
+static int nnp_dbg_admit_chain_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, nnp_dbg_admit_chain_show, inode->i_private);
+}
+
+static ssize_t nnp_dbg_admit_chain_write(struct file *file,
+					 const char __user *buf, size_t count,
+					 loff_t *ppos)
+{
+	struct seq_file *sf = file->private_data;
+	struct nnp_kmod_priv *vpriv = sf ? sf->private : NULL;
+	char kbuf[32];
+	size_t n;
+	u8 mode;
+
+	if (!vpriv || count == 0U)
+		return -EINVAL;
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	n = min(count, sizeof(kbuf) - 1U);
+	if (copy_from_user(kbuf, buf, n))
+		return -EFAULT;
+	kbuf[n] = '\0';
+	if (sysfs_streq(kbuf, "0") || sysfs_streq(kbuf, "off"))
+		mode = NNP_COORD_TUN_GUARD_OFF;
+	else if (sysfs_streq(kbuf, "1") || sysfs_streq(kbuf, "dry-run"))
+		mode = NNP_COORD_TUN_GUARD_DRY_RUN;
+	else if (sysfs_streq(kbuf, "2") || sysfs_streq(kbuf, "enforce"))
+		mode = NNP_COORD_TUN_GUARD_ENFORCE;
+	else
+		return -EINVAL;
+
+	if (nnp_coord_set_tun_guard_mode(vpriv, mode) != 0)
+		return -ENODEV;
+	return (ssize_t)count;
+}
+
+static const struct file_operations nnp_dbg_admit_chain_fops = {
+	.owner   = THIS_MODULE,
+	.open    = nnp_dbg_admit_chain_open,
+	.read    = seq_read,
+	.write   = nnp_dbg_admit_chain_write,
+	.llseek  = seq_lseek,
+	.release = single_release,
+};
+
 void nnp_ctl_cdev_register_debugfs(struct nnp_kmod_priv *vpriv,
 				   struct dentry *dbg_dir)
 {
@@ -3312,6 +3456,10 @@ void nnp_ctl_cdev_register_debugfs(struct nnp_kmod_priv *vpriv,
 
 	debugfs_create_file("ext_hooks", 0444, dbg_dir, vpriv,
 			    &nnp_dbg_ext_hooks_fops);
+	debugfs_create_file("admit_chain", 0644, dbg_dir, vpriv,
+			    &nnp_dbg_admit_chain_fops);
+	debugfs_create_file("pipeline", 0444, dbg_dir, vpriv,
+			    &nnp_dbg_pipeline_fops);
 	debugfs_create_file("pon_status", 0444, dbg_dir, vpriv,
 			    &nnp_dbg_pon_status_fops);
 	debugfs_create_file("pon_hw_regs", 0444, dbg_dir, vpriv,
