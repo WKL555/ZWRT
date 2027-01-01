@@ -43,8 +43,26 @@ jobs:
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615mv30=y
 
+          CONFIG_KERNEL_DEBUG_KERNEL=y
+          CONFIG_KERNEL_DEBUG_INFO=y
+          CONFIG_KERNEL_DEBUG_INFO_REDUCED=n
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+
+          CONFIG_PACKAGE_libstdcpp=y
+          CONFIG_PACKAGE_kmod-nfnetlink-queue=y
+          CONFIG_PACKAGE_kmod-nft-queue=y
+          CONFIG_PACKAGE_kmod-sched-bpf=y
+          CONFIG_PACKAGE_kmod-sched-core=y
+          CONFIG_PACKAGE_kmod-veth=y
+          CONFIG_PACKAGE_kmod-inet-diag=y
+          CONFIG_PACKAGE_kmod-netlink-diag=y
+
+          CONFIG_PACKAGE_dae=y
+          CONFIG_PACKAGE_mcfast=y
+          CONFIG_PACKAGE_luci-app-flowproxy=y
           CONFIG_PACKAGE_luci-app-prism=y
           CONFIG_PACKAGE_wget-ssl=y
+          
           EOF
 
           make defconfig
