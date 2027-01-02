@@ -1,33 +1,122 @@
-
 name: Build ZWRT F7615MV30
 
 on:
+  schedule:
+    - cron: "0 */6 * * *"
   workflow_dispatch:
+  push:
+    branches:
+      - master
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
 
 concurrency:
-  group: build-f7615mv30
+  group: f7615mv30-${{ github.event_name }}
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build F7615MV30
+  sync-upstream:
+    name: Check and Sync Upstream
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout personal repository
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
 
+      - name: Fetch upstream
+        id: compare
+        env:
+          UPSTREAM_REPO: fxfall/ZWRT
+        run: |
+          set -e
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch origin master
+          git fetch upstream master
+
+          LOCAL_SHA="$(git rev-parse origin/master)"
+          UPSTREAM_SHA="$(git rev-parse upstream/master)"
+          echo "Personal master: ${LOCAL_SHA}"
+          echo "Upstream master: ${UPSTREAM_SHA}"
+
+          if git merge-base --is-ancestor "${UPSTREAM_SHA}" "${LOCAL_SHA}"; then
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+            echo "No upstream updates. Nothing to do."
+          else
+            echo "has_updates=true" >> "$GITHUB_OUTPUT"
+            echo "Upstream updates detected."
+          fi
+
+      - name: Merge upstream into sync branch
+        if: steps.compare.outputs.has_updates == 'true'
+        env:
+          SYNC_BRANCH: sync-upstream-master
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${SYNC_BRANCH}" origin/master
+          git merge --no-edit upstream/master
+          git push --force origin "HEAD:refs/heads/${SYNC_BRANCH}"
+
+      - name: Create or update upstream Pull Request
+        if: steps.compare.outputs.has_updates == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const head = owner + ':sync-upstream-master';
+            const base = 'master';
+
+            const { data: pulls } = await github.rest.pulls.list({
+              owner, repo, state: 'open', head, base
+            });
+
+            if (pulls.length > 0) {
+              core.info('Existing upstream sync PR: ' + pulls[0].html_url);
+            } else {
+              const { data: pr } = await github.rest.pulls.create({
+                owner,
+                repo,
+                head: 'sync-upstream-master',
+                base,
+                title: 'Sync upstream fxfall/ZWRT master',
+                body: [
+                  '## Upstream synchronization',
+                  '',
+                  'This PR merges the latest fxfall/ZWRT master into WKL555/ZWRT master.',
+                  '',
+                  '- Review the changes before merging.',
+                  '- F7615MV30 firmware compilation starts automatically after this PR is merged.',
+                  '- No firmware is built by the scheduled sync job.'
+                ].join('\n')
+              });
+              core.info('Created upstream sync PR: ' + pr.html_url);
+            }
+
+  build:
+    name: Build and Release F7615MV30
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
     container:
       image: ghcr.io/nattsu39/zwrt-build-env:ubuntu24.04
-
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          ref: master
 
       - name: Show build information
         run: |
           echo "================================"
           echo "ZWRT F7615MV30"
           echo "Branch: master"
+          echo "Commit: $(git rev-parse --short HEAD)"
           echo "================================"
           git log -1 --oneline
 
@@ -61,9 +150,7 @@ jobs:
           CONFIG_PACKAGE_mcfast=y
           CONFIG_PACKAGE_luci-app-prism=y
           CONFIG_PACKAGE_wget-ssl=y
-          
           EOF
-
           make defconfig
 
       - name: Download sources
@@ -78,7 +165,6 @@ jobs:
         if: success()
         run: |
           mkdir -p release
-
           find bin/targets/zte/zx279133 \
             -type f \
             \( -name '*sysupgrade.bin' \
@@ -87,11 +173,14 @@ jobs:
             -o -name 'sha256sums' \) \
             -exec cp {} release/ \;
 
+          if [ -z "$(find release -maxdepth 1 -type f -print -quit)" ]; then
+            echo "No firmware files found!"
+            exit 1
+          fi
           echo "===== Firmware files ====="
           ls -lh release/
 
-      - name: Upload firmware
-        if: success()
+      - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
           name: ZWRT-F7615MV30
@@ -99,3 +188,19 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: f7615mv30-${{ github.run_number }}-${{ github.run_attempt }}
+          name: ZWRT F7615MV30 Build ${{ github.run_number }}
+          body: |
+            ## ZWRT F7615MV30
+            - Source: WKL555/ZWRT master
+            - Commit: ${{ github.sha }}
+            - Trigger: master branch update (including merged upstream sync PR)
+            Firmware files and checksum files are attached below.
+          files: release/*
+          fail_on_unmatched_files: true
+          generate_release_notes: false
+          make_latest: true
